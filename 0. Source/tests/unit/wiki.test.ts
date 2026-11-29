@@ -286,20 +286,53 @@ summary: 핵심 목표 요약
     }
     expect(settled).toBe(true);
 
+    // Pairwise minimum & average distances stay comfortably spaced
+    const settledPos = sim.getPositions();
+    const ids = Object.keys(settledPos);
+    const pairwiseStats = (coords: Record<string, { x: number; y: number }>) => {
+      let minDist = Infinity;
+      let sum = 0;
+      let count = 0;
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) {
+          const p1 = coords[ids[i]];
+          const p2 = coords[ids[j]];
+          const d = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+          if (d < minDist) minDist = d;
+          sum += d;
+          count += 1;
+        }
+      }
+      return { minDist, meanDist: sum / count };
+    };
+    const beforeStats = pairwiseStats(settledPos);
+    expect(beforeStats.minDist).toBeGreaterThanOrEqual(55);
+
     // Elastic pinning pulls connected neighbor toward pinned position
     const beforePinB = sim.getPositions()['b.md'];
+    const beforeDistToPin = Math.hypot(beforePinB.x - 640, beforePinB.y - 340);
     sim.pin('a.md', 640, 340);
     for (let i = 0; i < 30; i++) {
       sim.tick();
     }
     const afterPin = sim.getPositions();
     expect(afterPin['a.md']).toEqual({ x: 640, y: 340 });
-    expect(afterPin['b.md'].x).toBeGreaterThan(beforePinB.x);
+    const afterDistToPin = Math.hypot(afterPin['b.md'].x - 640, afterPin['b.md'].y - 340);
+    expect(afterDistToPin).toBeLessThan(beforeDistToPin);
     sim.unpin('a.md');
 
-    // Parameter updates and scatter reheat the simulation
-    sim.updateParams({ repelForce: 820, linkDistance: 140 });
+    // Re-settle at default params, then verify slider expansion increases spacing
+    for (let i = 0; i < 200; i++) {
+      if (!sim.tick()) break;
+    }
+    const baseMean = pairwiseStats(sim.getPositions()).meanDist;
+    sim.updateParams({ repelForce: 1100, linkDistance: 170 });
     expect(sim.tick()).toBe(true);
+    for (let i = 0; i < 80; i++) {
+      sim.tick();
+    }
+    const expandedMean = pairwiseStats(sim.getPositions()).meanDist;
+    expect(expandedMean).toBeGreaterThan(baseMean);
 
     const beforeScatter = sim.getPositions()['d.md'];
     sim.scatter();

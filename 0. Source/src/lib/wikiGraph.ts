@@ -242,21 +242,28 @@ export function layoutWikiGraph(
 }
 
 export interface WikiForceParams {
-  /** 중심으로 당기는 힘 (0.01 ~ 0.15) */
+  /** 중심으로 당기는 힘 (0.005 ~ 0.10) */
   centerForce: number;
   /** 노드 간 반발력 계수 (120 ~ 1200) */
   repelForce: number;
-  /** 연결선 탄성 계수 (0.05 ~ 0.5) */
+  /** 연결선 탄성 계수 (0.04 ~ 0.40) */
   linkForce: number;
-  /** 연결선 목표 길이(px, 45 ~ 180) */
+  /** 연결선 목표 길이(px, 60 ~ 220) */
   linkDistance: number;
 }
 
 export const DEFAULT_FORCE_PARAMS: WikiForceParams = {
-  centerForce: 0.045,
-  repelForce: 420,
-  linkForce: 0.22,
-  linkDistance: 88,
+  centerForce: 0.03,
+  repelForce: 500,
+  linkForce: 0.14,
+  linkDistance: 120,
+};
+
+export const LOCAL_FORCE_PARAMS: WikiForceParams = {
+  centerForce: 0.04,
+  repelForce: 260,
+  linkForce: 0.18,
+  linkDistance: 84,
 };
 
 export interface WikiForceSimulationOptions {
@@ -292,10 +299,10 @@ function clampNumber(value: number, min: number, max: number): number {
 
 function sanitizeParams(input?: Partial<WikiForceParams>): WikiForceParams {
   return {
-    centerForce: clampNumber(input?.centerForce ?? DEFAULT_FORCE_PARAMS.centerForce, 0.01, 0.25),
-    repelForce: clampNumber(input?.repelForce ?? DEFAULT_FORCE_PARAMS.repelForce, 80, 1400),
-    linkForce: clampNumber(input?.linkForce ?? DEFAULT_FORCE_PARAMS.linkForce, 0.04, 0.6),
-    linkDistance: clampNumber(input?.linkDistance ?? DEFAULT_FORCE_PARAMS.linkDistance, 40, 220),
+    centerForce: clampNumber(input?.centerForce ?? DEFAULT_FORCE_PARAMS.centerForce, 0.005, 0.15),
+    repelForce: clampNumber(input?.repelForce ?? DEFAULT_FORCE_PARAMS.repelForce, 100, 1400),
+    linkForce: clampNumber(input?.linkForce ?? DEFAULT_FORCE_PARAMS.linkForce, 0.03, 0.5),
+    linkDistance: clampNumber(input?.linkDistance ?? DEFAULT_FORCE_PARAMS.linkDistance, 50, 240),
   };
 }
 
@@ -377,10 +384,15 @@ export function createForceSimulation(
   let pinnedIdx: number | null = null;
   let tickCount = 0;
 
-  const minBoundX = -width * 0.35;
-  const maxBoundX = width * 1.35;
-  const minBoundY = -height * 0.35;
-  const maxBoundY = height * 1.35;
+  const minBoundX = -width * 0.75;
+  const maxBoundX = width * 1.75;
+  const minBoundY = -height * 0.75;
+  const maxBoundY = height * 1.75;
+
+  const aspect = width > 0 && height > 0 ? width / height : 1;
+  const pullXScale = aspect > 1.15 ? 0.72 : 1;
+  const pullYScale = aspect > 1.15 ? 1.15 : 1;
+  const labelPad = Math.min(width, height) < 320 ? 34 : 52;
 
   function reheat(nextAlpha = 0.65): void {
     if (n === 0) return;
@@ -398,35 +410,39 @@ export function createForceSimulation(
     const forceX = new Float64Array(n);
     const forceY = new Float64Array(n);
 
-    // 1. 중심 인력 (고립 노드·전체 군집이 시야 밖으로 흩어지지 않도록 부드럽게 당김)
+    // 1. 중심 인력 (가로가 넓은 캔버스에서는 수평 퍼짐을 허용하고, 초점 노드는 중앙에 고정)
     for (let i = 0; i < n; i++) {
-      const pull = ordered[i].id === centerId ? Math.max(0.28, params.centerForce * 3) : params.centerForce;
-      forceX[i] += (cx - posX[i]) * pull * alpha;
-      forceY[i] += (cy - posY[i]) * pull * alpha;
+      if (ordered[i].id === centerId) {
+        const focalPull = Math.max(0.28, params.centerForce * 3);
+        forceX[i] += (cx - posX[i]) * focalPull * alpha;
+        forceY[i] += (cy - posY[i]) * focalPull * alpha;
+      } else {
+        forceX[i] += (cx - posX[i]) * params.centerForce * pullXScale * alpha;
+        forceY[i] += (cy - posY[i]) * params.centerForce * pullYScale * alpha;
+      }
     }
 
-    // 2. 노드 간 반발력 + 최소 간격 분리
+    // 2. 노드 간 1/dist 반발력 + 라벨 포함 최소 간격 충돌 분리
     for (let i = 0; i < n; i++) {
       const ri = nodeRadius(ordered[i].degree);
       for (let j = i + 1; j < n; j++) {
         let dx = posX[j] - posX[i];
         let dy = posY[j] - posY[i];
-        let distSq = dx * dx + dy * dy;
-        if (distSq < 1) {
+        let dist = Math.hypot(dx, dy);
+        if (dist < 1) {
           const fallbackAngle = (i * GOLDEN_ANGLE + j) % (Math.PI * 2);
           dx = Math.cos(fallbackAngle) * 2;
           dy = Math.sin(fallbackAngle) * 2;
-          distSq = 4;
+          dist = 2;
         }
 
-        const dist = Math.sqrt(distSq);
         const rj = nodeRadius(ordered[j].degree);
-        const minSep = ri + rj + 26;
-        const degScale = 1 + Math.min(ordered[i].degree + ordered[j].degree, 12) * 0.04;
-        let rep = (params.repelForce * degScale * alpha) / Math.max(distSq, 64);
+        const minSep = ri + rj + labelPad;
+        const degScale = 1 + Math.min(ordered[i].degree + ordered[j].degree, 12) * 0.05;
+        let rep = (params.repelForce * 0.25 * degScale * alpha) / Math.max(dist, 24);
 
         if (dist < minSep) {
-          rep += ((minSep - dist) / minSep) * 1.8 * alpha;
+          rep += (minSep - dist) * 0.42 * Math.max(alpha, 0.2);
         }
 
         const rx = (dx / dist) * rep;
@@ -454,8 +470,8 @@ export function createForceSimulation(
     }
 
     // 4. 속도 감쇠·적분 및 안정화 클램프
-    const damping = 0.78;
-    const maxSpeed = 24;
+    const damping = 0.8;
+    const maxSpeed = 18;
     for (let i = 0; i < n; i++) {
       if (i === pinnedIdx) {
         velX[i] = 0;
@@ -486,7 +502,7 @@ export function createForceSimulation(
     for (let i = 0; i < n; i++) {
       if (i === pinnedIdx) continue;
       const angle = i * GOLDEN_ANGLE + phase;
-      const impulse = 10 + (i % 5) * 3.5;
+      const impulse = 14 + (i % 5) * 4.5;
       velX[i] += Math.cos(angle) * impulse;
       velY[i] += Math.sin(angle) * impulse;
     }

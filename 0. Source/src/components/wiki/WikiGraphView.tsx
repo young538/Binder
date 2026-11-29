@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { WIKI_CATEGORY_LABEL, WikiGraphData, WikiGraphNode, WikiGraphNodeCategory } from '@/lib/wiki';
 import {
   DEFAULT_FORCE_PARAMS,
+  LOCAL_FORCE_PARAMS,
   WikiForceParams,
   WikiForceSimulation,
   createForceSimulation,
@@ -94,8 +95,8 @@ const FORCE_SLIDERS: Array<{
   {
     key: 'centerForce',
     label: '중심 인력',
-    min: 0.01,
-    max: 0.15,
+    min: 0.005,
+    max: 0.1,
     step: 0.005,
     format: (v) => v.toFixed(3),
   },
@@ -103,24 +104,24 @@ const FORCE_SLIDERS: Array<{
     key: 'repelForce',
     label: '반발력',
     min: 120,
-    max: 1100,
+    max: 1200,
     step: 20,
     format: (v) => String(Math.round(v)),
   },
   {
     key: 'linkForce',
     label: '링크 장력',
-    min: 0.05,
-    max: 0.5,
+    min: 0.04,
+    max: 0.4,
     step: 0.02,
     format: (v) => v.toFixed(2),
   },
   {
     key: 'linkDistance',
     label: '링크 거리',
-    min: 45,
-    max: 180,
-    step: 4,
+    min: 60,
+    max: 220,
+    step: 5,
     format: (v) => `${Math.round(v)}px`,
   },
 ];
@@ -268,7 +269,7 @@ export function WikiGraphView({
       width: viewWidth,
       height: viewHeight,
       centerId: isLocal ? activePath : null,
-      params: forceParamsRef.current,
+      params: isLocal ? LOCAL_FORCE_PARAMS : forceParamsRef.current,
       previousPositions: hasMountedSimRef.current ? livePositionsRef.current : undefined,
       bloomFromCenter: !isLocal && !hasMountedSimRef.current && !reducedMotion,
     });
