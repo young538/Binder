@@ -140,3 +140,24 @@ input[type="number"]::-webkit-outer-spin-button {
 input[type="number"] {
   -moz-appearance: textfield;
 }
+
+/* 위키 연결 그래프 호버 링크 흐름 애니메이션 */
+@keyframes wiki-edge-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.wiki-edge-flow {
+  stroke-dasharray: 6 6;
+  animation: wiki-edge-flow 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wiki-edge-flow {
+    animation: none;
+  }
+}

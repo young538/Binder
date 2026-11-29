@@ -240,3 +240,333 @@ export function layoutWikiGraph(
   });
   return out;
 }
+
+export interface WikiForceParams {
+  /** 중심으로 당기는 힘 (0.01 ~ 0.15) */
+  centerForce: number;
+  /** 노드 간 반발력 계수 (120 ~ 1200) */
+  repelForce: number;
+  /** 연결선 탄성 계수 (0.05 ~ 0.5) */
+  linkForce: number;
+  /** 연결선 목표 길이(px, 45 ~ 180) */
+  linkDistance: number;
+}
+
+export const DEFAULT_FORCE_PARAMS: WikiForceParams = {
+  centerForce: 0.045,
+  repelForce: 420,
+  linkForce: 0.22,
+  linkDistance: 88,
+};
+
+export interface WikiForceSimulationOptions {
+  width: number;
+  height: number;
+  centerId?: string | null;
+  params?: Partial<WikiForceParams>;
+  previousPositions?: Record<string, { x: number; y: number }>;
+  bloomFromCenter?: boolean;
+}
+
+export interface WikiForceSimulation {
+  /** 한 프레임을 계산한다. 계속 애니메이션이 필요하면 true, 수렴하면 false를 반환한다. */
+  tick: () => boolean;
+  reheat: (alpha?: number) => void;
+  scatter: () => void;
+  pin: (id: string, x: number, y: number) => void;
+  unpin: (id: string) => void;
+  updateParams: (partial: Partial<WikiForceParams>) => void;
+  getPositions: () => Record<string, { x: number; y: number }>;
+  computeFitTransform: (viewWidth?: number, viewHeight?: number) => {
+    x: number;
+    y: number;
+    scale: number;
+  };
+}
+
+const GOLDEN_ANGLE = 2.399963229728653;
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function sanitizeParams(input?: Partial<WikiForceParams>): WikiForceParams {
+  return {
+    centerForce: clampNumber(input?.centerForce ?? DEFAULT_FORCE_PARAMS.centerForce, 0.01, 0.25),
+    repelForce: clampNumber(input?.repelForce ?? DEFAULT_FORCE_PARAMS.repelForce, 80, 1400),
+    linkForce: clampNumber(input?.linkForce ?? DEFAULT_FORCE_PARAMS.linkForce, 0.04, 0.6),
+    linkDistance: clampNumber(input?.linkDistance ?? DEFAULT_FORCE_PARAMS.linkDistance, 40, 220),
+  };
+}
+
+/**
+ * 60fps requestAnimationFrame에서 구동되는 실시간 force-directed 물리 시뮬레이션.
+ * 드래그(pin/unpin), 필터 전환 시 위치 계승, 중심 개화(bloom), 흔들기(scatter),
+ * 슬라이더 실시간 파라미터 조정을 지원하며, 충분히 수렴하면 자동 휴면한다.
+ */
+export function createForceSimulation(
+  nodes: WikiGraphNode[],
+  edges: WikiGraphEdge[],
+  options: WikiForceSimulationOptions,
+): WikiForceSimulation {
+  const { width, height, centerId = null, previousPositions, bloomFromCenter = false } = options;
+  let params = sanitizeParams(options.params);
+
+  const ordered = [...nodes].sort((a, b) => a.id.localeCompare(b.id));
+  const n = ordered.length;
+  const cx = width / 2;
+  const cy = height / 2;
+
+  const idToIndex = new Map<string, number>();
+  ordered.forEach((node, idx) => idToIndex.set(node.id, idx));
+
+  const posX = new Float64Array(n);
+  const posY = new Float64Array(n);
+  const velX = new Float64Array(n);
+  const velY = new Float64Array(n);
+
+  const initBaseRadius = Math.min(width, height) * 0.28;
+  ordered.forEach((node, idx) => {
+    const prev = previousPositions?.[node.id];
+    if (prev && Number.isFinite(prev.x) && Number.isFinite(prev.y) && !bloomFromCenter) {
+      posX[idx] = prev.x;
+      posY[idx] = prev.y;
+      return;
+    }
+
+    const sectorAngle = SECTOR_ANGLE[node.category] ?? 0;
+    const spreadAngle = sectorAngle + (((idx % 7) - 3) * 0.28) + idx * 0.11;
+
+    if (bloomFromCenter) {
+      if (node.id === centerId) {
+        posX[idx] = cx;
+        posY[idx] = cy;
+      } else {
+        const seedR = 6 + (idx % 6) * 3.5;
+        posX[idx] = cx + Math.cos(spreadAngle) * seedR;
+        posY[idx] = cy + Math.sin(spreadAngle) * seedR;
+        const kick = 5 + (idx % 5) * 1.8;
+        velX[idx] = Math.cos(spreadAngle) * kick;
+        velY[idx] = Math.sin(spreadAngle) * kick;
+      }
+      return;
+    }
+
+    if (node.id === centerId) {
+      posX[idx] = cx;
+      posY[idx] = cy;
+      return;
+    }
+
+    const ring = 0.3 + ((idx % 5) / 5) * 0.65;
+    const radius = Math.max(36, initBaseRadius * ring);
+    posX[idx] = cx + Math.cos(spreadAngle) * radius;
+    posY[idx] = cy + Math.sin(spreadAngle) * radius;
+  });
+
+  const indexedEdges: Array<{ a: number; b: number; resolved: boolean }> = [];
+  for (const edge of edges) {
+    const a = idToIndex.get(edge.source);
+    const b = idToIndex.get(edge.target);
+    if (a !== undefined && b !== undefined && a !== b) {
+      indexedEdges.push({ a, b, resolved: edge.resolved });
+    }
+  }
+
+  let alpha = n === 0 ? 0 : bloomFromCenter ? 1.0 : 0.72;
+  let pinnedIdx: number | null = null;
+  let tickCount = 0;
+
+  const minBoundX = -width * 0.35;
+  const maxBoundX = width * 1.35;
+  const minBoundY = -height * 0.35;
+  const maxBoundY = height * 1.35;
+
+  function reheat(nextAlpha = 0.65): void {
+    if (n === 0) return;
+    alpha = Math.max(alpha, clampNumber(nextAlpha, 0.05, 1.0));
+  }
+
+  function tick(): boolean {
+    if (n === 0) return false;
+    if (alpha <= 0.004) {
+      alpha = 0;
+      return false;
+    }
+
+    tickCount += 1;
+    const forceX = new Float64Array(n);
+    const forceY = new Float64Array(n);
+
+    // 1. 중심 인력 (고립 노드·전체 군집이 시야 밖으로 흩어지지 않도록 부드럽게 당김)
+    for (let i = 0; i < n; i++) {
+      const pull = ordered[i].id === centerId ? Math.max(0.28, params.centerForce * 3) : params.centerForce;
+      forceX[i] += (cx - posX[i]) * pull * alpha;
+      forceY[i] += (cy - posY[i]) * pull * alpha;
+    }
+
+    // 2. 노드 간 반발력 + 최소 간격 분리
+    for (let i = 0; i < n; i++) {
+      const ri = nodeRadius(ordered[i].degree);
+      for (let j = i + 1; j < n; j++) {
+        let dx = posX[j] - posX[i];
+        let dy = posY[j] - posY[i];
+        let distSq = dx * dx + dy * dy;
+        if (distSq < 1) {
+          const fallbackAngle = (i * GOLDEN_ANGLE + j) % (Math.PI * 2);
+          dx = Math.cos(fallbackAngle) * 2;
+          dy = Math.sin(fallbackAngle) * 2;
+          distSq = 4;
+        }
+
+        const dist = Math.sqrt(distSq);
+        const rj = nodeRadius(ordered[j].degree);
+        const minSep = ri + rj + 26;
+        const degScale = 1 + Math.min(ordered[i].degree + ordered[j].degree, 12) * 0.04;
+        let rep = (params.repelForce * degScale * alpha) / Math.max(distSq, 64);
+
+        if (dist < minSep) {
+          rep += ((minSep - dist) / minSep) * 1.8 * alpha;
+        }
+
+        const rx = (dx / dist) * rep;
+        const ry = (dy / dist) * rep;
+        forceX[i] -= rx;
+        forceY[i] -= ry;
+        forceX[j] += rx;
+        forceY[j] += ry;
+      }
+    }
+
+    // 3. 연결선 스프링 장력
+    for (const edge of indexedEdges) {
+      const dx = posX[edge.b] - posX[edge.a];
+      const dy = posY[edge.b] - posY[edge.a];
+      const dist = Math.max(Math.sqrt(dx * dx + dy * dy), 1);
+      const targetLen = params.linkDistance * (edge.resolved ? 1 : 1.18);
+      const spring = ((dist - targetLen) / dist) * params.linkForce * (edge.resolved ? 1 : 0.72) * alpha;
+      const sx = dx * spring;
+      const sy = dy * spring;
+      forceX[edge.a] += sx;
+      forceY[edge.a] += sy;
+      forceX[edge.b] -= sx;
+      forceY[edge.b] -= sy;
+    }
+
+    // 4. 속도 감쇠·적분 및 안정화 클램프
+    const damping = 0.78;
+    const maxSpeed = 24;
+    for (let i = 0; i < n; i++) {
+      if (i === pinnedIdx) {
+        velX[i] = 0;
+        velY[i] = 0;
+        continue;
+      }
+      velX[i] = (velX[i] + forceX[i]) * damping;
+      velY[i] = (velY[i] + forceY[i]) * damping;
+
+      const speed = Math.hypot(velX[i], velY[i]);
+      if (speed > maxSpeed) {
+        const scale = maxSpeed / speed;
+        velX[i] *= scale;
+        velY[i] *= scale;
+      }
+
+      posX[i] = clampNumber(posX[i] + velX[i], minBoundX, maxBoundX);
+      posY[i] = clampNumber(posY[i] + velY[i], minBoundY, maxBoundY);
+    }
+
+    alpha *= pinnedIdx !== null ? 0.985 : 0.968;
+    return alpha > 0.004;
+  }
+
+  function scatter(): void {
+    if (n === 0) return;
+    const phase = tickCount * 0.73 + 1.1;
+    for (let i = 0; i < n; i++) {
+      if (i === pinnedIdx) continue;
+      const angle = i * GOLDEN_ANGLE + phase;
+      const impulse = 10 + (i % 5) * 3.5;
+      velX[i] += Math.cos(angle) * impulse;
+      velY[i] += Math.sin(angle) * impulse;
+    }
+    reheat(0.95);
+  }
+
+  function pin(id: string, x: number, y: number): void {
+    const idx = idToIndex.get(id);
+    if (idx === undefined) return;
+    pinnedIdx = idx;
+    posX[idx] = clampNumber(x, minBoundX, maxBoundX);
+    posY[idx] = clampNumber(y, minBoundY, maxBoundY);
+    velX[idx] = 0;
+    velY[idx] = 0;
+    reheat(0.55);
+  }
+
+  function unpin(id: string): void {
+    const idx = idToIndex.get(id);
+    if (idx === undefined || pinnedIdx !== idx) return;
+    pinnedIdx = null;
+    reheat(0.32);
+  }
+
+  function updateParams(partial: Partial<WikiForceParams>): void {
+    params = sanitizeParams({ ...params, ...partial });
+    reheat(0.62);
+  }
+
+  function getPositions(): Record<string, { x: number; y: number }> {
+    const out: Record<string, { x: number; y: number }> = {};
+    for (let i = 0; i < n; i++) {
+      out[ordered[i].id] = {
+        x: Math.round(posX[i] * 10) / 10,
+        y: Math.round(posY[i] * 10) / 10,
+      };
+    }
+    return out;
+  }
+
+  function computeFitTransform(
+    viewWidth = width,
+    viewHeight = height,
+  ): { x: number; y: number; scale: number } {
+    if (n === 0) return { x: 0, y: 0, scale: 1 };
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const pad = nodeRadius(ordered[i].degree) + 34;
+      if (posX[i] - pad < minX) minX = posX[i] - pad;
+      if (posX[i] + pad > maxX) maxX = posX[i] + pad;
+      if (posY[i] - pad < minY) minY = posY[i] - pad;
+      if (posY[i] + pad > maxY) maxY = posY[i] + pad;
+    }
+    const spanX = Math.max(maxX - minX, 140);
+    const spanY = Math.max(maxY - minY, 140);
+    const scale = clampNumber(
+      Math.min((viewWidth * 0.88) / spanX, (viewHeight * 0.88) / spanY),
+      0.45,
+      1.35,
+    );
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    return {
+      x: Math.round((viewWidth / 2 - midX * scale) * 10) / 10,
+      y: Math.round((viewHeight / 2 - midY * scale) * 10) / 10,
+      scale: Math.round(scale * 1000) / 1000,
+    };
+  }
+
+  return {
+    tick,
+    reheat,
+    scatter,
+    pin,
+    unpin,
+    updateParams,
+    getPositions,
+    computeFitTransform,
+  };
+}

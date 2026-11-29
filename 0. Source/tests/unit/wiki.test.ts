@@ -11,7 +11,9 @@ import {
 } from '@/lib/wiki';
 import { WikiService, resolveSafeWikiPath } from '@/lib/server/wiki/service';
 import {
+  DEFAULT_FORCE_PARAMS,
   computeNeighborhood,
+  createForceSimulation,
   filterWikiGraph,
   layoutWikiGraph,
 } from '@/lib/wikiGraph';
@@ -213,5 +215,104 @@ summary: 핵심 목표 요약
     expect(other.getIndex().stats.rawInboxCount).toBe(1);
     expect(owner.getIndex().stats.rawInboxCount).toBe(2);
     expect(other.search('목표 노트')).toHaveLength(0);
+  });
+
+  it('createForceSimulation supports bloom, elastic node pinning, scatter, param updates & auto-sleep', () => {
+    const nodes = [
+      {
+        id: 'a.md',
+        label: 'A',
+        category: 'topics' as const,
+        summary: '',
+        tags: [],
+        degree: 2,
+        backlinkCount: 1,
+        outgoingCount: 1,
+        isOrphan: false,
+      },
+      {
+        id: 'b.md',
+        label: 'B',
+        category: 'life' as const,
+        summary: '',
+        tags: [],
+        degree: 1,
+        backlinkCount: 1,
+        outgoingCount: 0,
+        isOrphan: false,
+      },
+      {
+        id: 'c.md',
+        label: 'C',
+        category: 'sources' as const,
+        summary: '',
+        tags: [],
+        degree: 1,
+        backlinkCount: 0,
+        outgoingCount: 1,
+        isOrphan: false,
+      },
+      {
+        id: 'd.md',
+        label: 'D',
+        category: 'synthesis' as const,
+        summary: '',
+        tags: [],
+        degree: 0,
+        backlinkCount: 0,
+        outgoingCount: 0,
+        isOrphan: true,
+      },
+    ];
+    const edges = [
+      { source: 'a.md', target: 'b.md', resolved: true },
+      { source: 'c.md', target: 'a.md', resolved: true },
+    ];
+
+    const sim = createForceSimulation(nodes, edges, {
+      width: 780,
+      height: 480,
+      bloomFromCenter: true,
+      params: DEFAULT_FORCE_PARAMS,
+    });
+
+    // Settles cleanly and auto-sleeps (tick returns false)
+    let settled = false;
+    for (let i = 0; i < 320; i++) {
+      if (!sim.tick()) {
+        settled = true;
+        break;
+      }
+    }
+    expect(settled).toBe(true);
+
+    // Elastic pinning pulls connected neighbor toward pinned position
+    const beforePinB = sim.getPositions()['b.md'];
+    sim.pin('a.md', 640, 340);
+    for (let i = 0; i < 30; i++) {
+      sim.tick();
+    }
+    const afterPin = sim.getPositions();
+    expect(afterPin['a.md']).toEqual({ x: 640, y: 340 });
+    expect(afterPin['b.md'].x).toBeGreaterThan(beforePinB.x);
+    sim.unpin('a.md');
+
+    // Parameter updates and scatter reheat the simulation
+    sim.updateParams({ repelForce: 820, linkDistance: 140 });
+    expect(sim.tick()).toBe(true);
+
+    const beforeScatter = sim.getPositions()['d.md'];
+    sim.scatter();
+    expect(sim.tick()).toBe(true);
+    const afterScatter = sim.getPositions()['d.md'];
+    expect(
+      afterScatter.x !== beforeScatter.x || afterScatter.y !== beforeScatter.y,
+    ).toBe(true);
+
+    const fit = sim.computeFitTransform(780, 480);
+    expect(Number.isFinite(fit.x)).toBe(true);
+    expect(Number.isFinite(fit.y)).toBe(true);
+    expect(fit.scale).toBeGreaterThanOrEqual(0.45);
+    expect(fit.scale).toBeLessThanOrEqual(1.35);
   });
 });

@@ -95,11 +95,23 @@ for (const width of [1280, 390]) {
     await expect(page.getByRole('img', { name: '현재 문서 로컬 그래프' })).toBeVisible();
     await checkNoHorizontalOverflow(page);
 
-    // Switch to Global Graph view and navigate to node via preview card
+    // Switch to Global Graph view and verify dynamic physics controls + preview navigation
     await page.getByRole('tab', { name: '그래프 보기' }).click();
     const globalSvg = page.getByRole('img', { name: '위키 연결 그래프' });
     await expect(globalSvg).toBeVisible();
     await checkNoHorizontalOverflow(page);
+
+    // Toggle Obsidian-style physics sliders & scatter action
+    const physicsBtn = page.getByRole('button', { name: '물리 설정', exact: true });
+    await physicsBtn.click();
+    await expect(physicsBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByLabel('반발력')).toBeVisible();
+    await expect(page.getByLabel('링크 거리')).toBeVisible();
+    await checkNoHorizontalOverflow(page);
+
+    await page.getByRole('button', { name: '흔들기', exact: true }).click();
+    await physicsBtn.click();
+    await expect(physicsBtn).toHaveAttribute('aria-pressed', 'false');
 
     // Toggle unresolved links ON -> 미작성-항목 appears
     const unresolvedBtn = page.getByRole('button', { name: '미작성 링크', exact: true });
